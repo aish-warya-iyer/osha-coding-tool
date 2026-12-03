@@ -234,6 +234,8 @@
   .cons-tag.dis{ background:var(--disagree-bg); }
   .cons-tag.ok{ background:var(--agree-bg); }
   .cons-legend span{ display:inline-block; padding:2px 8px; margin-right:6px; border:1px solid var(--rule); font-size:0.78rem; }
+  .cons-hist{ border-left:3px solid var(--rule); padding:2px 10px; margin:4px 0 8px; font-size:0.84rem; }
+  .cons-hist .h-reason{ font-style:italic; }
   .cons-note{ border-left:3px solid var(--rule); padding:2px 10px; margin:4px 0 8px; font-size:0.86rem; }
 </style>
 </head>
@@ -1512,6 +1514,31 @@ function consSectionHtml(row, S, rec){
   return `<table class="cons-table"><thead>${head}</thead><tbody>${gateRow}${itemRows}${textRows}</tbody></table>`;
 }
 
+// ---- Override history -------------------------------------------------------------------------
+// Every consensus save keeps the record it replaces in rec.history (oldest first). Nothing in a
+// snapshot is ever edited or dropped, so earlier decisions and notes survive any override.
+function consFinalText(f){
+  const k = Object.keys(f || {});
+  return k.length ? k.map(x => x + '=' + (f[x] ? 'Yes' : 'No')).join(', ') : '(no team decisions set)';
+}
+function consHistoryHtml(rec){
+  const h = (rec && rec.history) || [];
+  if(!h.length) return '';
+  return `<details class="chrome small" style="margin:6px 0;" data-cons-history><summary>Earlier versions (${h.length}) — kept when the team overrides a decision</summary>` +
+    h.slice().reverse().map(e => `<div class="cons-hist">
+      <strong>${e.legacy ? 'Earlier saved decision (old format)' : 'Saved ' + escapeHtml(e.savedAt ? new Date(e.savedAt).toLocaleString() : 'unknown time')}</strong>
+      ${e.recordedBy ? ' by ' + escapeHtml(e.recordedBy) : ''} · status ${escapeHtml(e.status || 'open')}<br>
+      <em>Team decisions then:</em> ${escapeHtml(consFinalText(e.final))}<br>
+      ${e.decision ? '<em>Decision:</em> ' + escapeHtml(e.decision) + '<br>' : ''}
+      ${e.discussion ? '<em>Discussion:</em> ' + escapeHtml(e.discussion) + '<br>' : ''}
+      ${e.supersededAt ? '<span class="h-reason">Replaced ' + escapeHtml(new Date(e.supersededAt).toLocaleString()) + (e.supersededBy ? ' by ' + escapeHtml(e.supersededBy) : '') + (e.overrideReason ? ' — reason: ' + escapeHtml(e.overrideReason) : '') + '</span>' : ''}
+    </div>`).join('') + '</details>';
+}
+function consFinalChanged(prevFinal, final){
+  const a = prevFinal || {}, b = final || {};
+  return Object.keys(a).concat(Object.keys(b)).filter((k,i,arr) => arr.indexOf(k) === i && a[k] !== b[k]);
+}
+
 function consCardHtml(row){
   const rec = CONS.records[row.segmentId] || null;
   const legacyNote = (!rec && CONS.legacy[row.segmentId]) ? (CONS.legacy[row.segmentId].note || '') : '';
@@ -1555,6 +1582,9 @@ function consCardHtml(row){
         ${legacyNote ? '<div class="small">Pre-filled from an earlier saved decision — saving here moves it to the new record.</div>' : ''}</div>
       <div class="field"><label>Discussion notes</label>
         <textarea data-f="discussion">${escapeHtml((rec && rec.discussion) || '')}</textarea></div>
+      <div class="field"><label>Reason for override <span class="small">(required if you change an earlier team decision, or set a value the coders had agreed on)</span></label>
+        <input type="text" data-f="reason" placeholder="e.g. Codebook v3.1 refined the definition of this code" style="width:100%;"></div>
+      ${consHistoryHtml(rec)}
       <div class="btnrow">
         <label class="small">Status
           <select data-f="status"><option value="open"${status==='open'?' selected':''}>Open</option><option value="resolved"${status==='resolved'?' selected':''}>Resolved</option></select></label>
@@ -1595,7 +1625,7 @@ function consensusCsv(){
   });
   const header = ['segmentId','commentId','why_included','fields_in_disagreement','status','final_decision','discussion_notes','recorded_by','saved_at']
     .concat(codes.map(c => 'final_'+c.replace(':','_')))
-    .concat(['team_override_fields']);   // appended last so existing column positions don't move
+    .concat(['team_override_fields', 'override_history']);   // appended last so existing column positions don't move
   const out = [header];
   CONS.rows.forEach(r=>{
     const rec = CONS.records[r.segmentId] || {};
@@ -1611,7 +1641,11 @@ function consensusCsv(){
               rec.decision||'', rec.discussion||'', rec.recordedBy||'', rec.savedAt||'']
       .concat(codes.map(c => rec.final && c in rec.final ? (rec.final[c] ? 1 : 0) : ''))
       // fields where the team set a value although the coders did not disagree (an override)
-      .concat([Object.keys(rec.final || {}).filter(k => disCodes.indexOf(k) === -1).join(' ')]));
+      .concat([Object.keys(rec.final || {}).filter(k => disCodes.indexOf(k) === -1).join(' ')])
+      // every earlier version, oldest first, so the CSV keeps what the team decided and wrote before an override
+      .concat([(rec.history || []).map((e,n) => 'v' + (n+1) + ' [' + (e.savedAt || (e.legacy ? 'old format' : '')) + (e.recordedBy ? ' by ' + e.recordedBy : '') + '] status=' + (e.status || 'open') +
+        ' | team: ' + consFinalText(e.final) + ' | decision: ' + (e.decision || '') + ' | discussion: ' + (e.discussion || '') +
+        (e.overrideReason ? ' | replaced because: ' + e.overrideReason : '')).join(' || ')]));
   });
   return rowsToCsv(out);
 }
@@ -1674,14 +1708,57 @@ async function renderConsensus(){
         else if(sel.value === 'no') final[sel.dataset.final] = false;
       });
       const undecided = Array.from(card.querySelectorAll('tr.c-disagree select[data-final]')).filter(sel => !sel.value).length;
-      const rec = {
+      btn.disabled = true; msg.style.color = ''; msg.textContent = 'Saving…';
+      // Re-read the latest saved record first, so a save by someone else since this screen loaded
+      // is kept in the history instead of being overwritten.
+      let prev = CONS.records[segId] || null;
+      const fresh = await safeGet(CONSENSUS_PREFIX + segId);
+      if(fresh){ try{ prev = JSON.parse(fresh); }catch(e){ /* keep the on-screen copy */ } }
+      const legacy = (!prev && CONS.legacy[segId]) ? CONS.legacy[segId] : null;
+      const reason = card.querySelector('[data-f="reason"]').value.trim();
+      const redKeys = Array.from(card.querySelectorAll('tr.c-disagree select[data-final]')).map(x => x.dataset.final);
+      const changed = prev ? consFinalChanged(prev.final, final) : [];
+      // an override = changing/removing an earlier team decision, or a first decision on a field the coders agreed on
+      const overrides = changed.filter(k => (prev && k in (prev.final || {})) || redKeys.indexOf(k) === -1);
+      if(overrides.length && !reason){
+        btn.disabled = false; msg.style.color = 'var(--flag)';
+        msg.textContent = 'Not saved. Add a short reason for the override (' + overrides.join(', ') + '). Nothing has been lost.';
+        card.querySelector('[data-f="reason"]').focus();
+        return;
+      }
+      if(!prev && !overrides.length){
+        // first save on this segment: overrides of coder agreement still need a reason
+        const firstOver = Object.keys(final).filter(k => redKeys.indexOf(k) === -1);
+        if(firstOver.length && !reason){
+          btn.disabled = false; msg.style.color = 'var(--flag)';
+          msg.textContent = 'Not saved. Add a short reason for the override (' + firstOver.join(', ') + ').';
+          card.querySelector('[data-f="reason"]').focus();
+          return;
+        }
+      }
+      const now = new Date().toISOString();
+      const by = card.querySelector('[data-f="by"]').value;
+      const history = ((prev && prev.history) || []).slice();
+      const next = {
         status: card.querySelector('[data-f="status"]').value,
         decision: card.querySelector('[data-f="decision"]').value,
         discussion: card.querySelector('[data-f="discussion"]').value,
-        recordedBy: card.querySelector('[data-f="by"]').value,
-        final, savedAt: new Date().toISOString()
+        recordedBy: by,
+        final, savedAt: now
       };
-      btn.disabled = true; msg.style.color = ''; msg.textContent = 'Saving…';
+      const same = prev && prev.status === next.status && prev.decision === next.decision &&
+        prev.discussion === next.discussion && prev.recordedBy === next.recordedBy && !consFinalChanged(prev.final, final).length;
+      if(same){
+        btn.disabled = false; msg.textContent = 'No changes to save.'; return;
+      }
+      if(prev){
+        history.push({ status: prev.status, decision: prev.decision, discussion: prev.discussion, recordedBy: prev.recordedBy,
+          final: prev.final || {}, savedAt: prev.savedAt, supersededAt: now, supersededBy: by, overrideReason: reason });
+      } else if(legacy && (legacy.note || '')){
+        history.push({ legacy: true, status: 'resolved', decision: legacy.note, discussion: '', recordedBy: '', final: {},
+          supersededAt: now, supersededBy: by, overrideReason: reason });
+      }
+      const rec = history.length ? Object.assign({}, next, { history }) : next;
       const ok = await safeSet(CONSENSUS_PREFIX + segId, JSON.stringify(rec));
       btn.disabled = false;
       if(!ok){
@@ -1696,6 +1773,9 @@ async function renderConsensus(){
       tag.classList.toggle('ok', rec.status === 'resolved');
       msg.textContent = 'Saved ' + new Date(rec.savedAt).toLocaleTimeString() +
         (rec.status === 'resolved' && undecided ? ` — note: ${undecided} red field(s) still have no team decision.` : '');
+      card.querySelector('[data-f="reason"]').value = '';
+      const hOld = card.querySelector('[data-cons-history]'); if(hOld) hOld.remove();
+      card.querySelector('[data-f="reason"]').closest('.field').insertAdjacentHTML('afterend', consHistoryHtml(rec));
       consUpdateSummary();
     };
   });
