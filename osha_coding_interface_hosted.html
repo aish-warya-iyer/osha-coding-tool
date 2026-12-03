@@ -234,6 +234,8 @@
   .cons-tag.dis{ background:var(--disagree-bg); }
   .cons-tag.ok{ background:var(--agree-bg); }
   .cons-legend span{ display:inline-block; padding:2px 8px; margin-right:6px; border:1px solid var(--rule); font-size:0.78rem; }
+  .cons-hist{ border-left:3px solid var(--rule); padding:2px 10px; margin:4px 0 8px; font-size:0.84rem; }
+  .cons-hist .h-reason{ font-style:italic; }
   .cons-note{ border-left:3px solid var(--rule); padding:2px 10px; margin:4px 0 8px; font-size:0.86rem; }
 </style>
 </head>
@@ -316,7 +318,7 @@ const CODEBOOK = [
       {code:'redundant_already_done', label:'Redundant/already done', q:'Does this segment argue the rule is unnecessary because employers already voluntarily provide heat protections?'},
     ]},
   { id:'F', title:'Evidence & legitimacy signals',
-    gate:"Does this segment support a claim with evidence, or ground the commenter's own authority/credibility in some basis?",
+    gate:"Does this segment 1) support a claim with evidence, or 2) ground the commenter's own authority/credibility in some basis?",
     items:[
       {code:'own_experience', label:'Own experience (evidence)', q:"Does this segment support its claim with the commenter's own firsthand experience?"},
       {code:'stats_studies', label:'Stats/studies', q:'Does this segment support its claim with data, statistics, or research findings?'},
@@ -623,10 +625,25 @@ function renderMyList(){
     <div class="card chrome">
       <p class="small">Click any segment below to open it directly — including ones you've already finished, so you can double-check or correct an answer.</p>
       <div class="items-list">${rows || '<p class="small chrome">No segments assigned.</p>'}</div>
+      <hr class="divider">
+      <div class="field">
+        <label>Second-coder pass: code a segment that is not on your list (saved under your own name, never someone else's)</label>
+        <input type="text" id="extraSegId" placeholder="e.g. OSHA-2021-0009-25344-11"/>
+        <div class="btnrow" style="margin-top:6px;"><button type="button" id="extraSegBtn">Open this segment</button><span class="small" id="extraSegMsg"></span></div>
+      </div>
       <div class="btnrow" style="margin-top:12px;"><button class="ghost" id="back">Back</button></div>
     </div>
   `;
   document.getElementById('back').onclick = ()=>{ STATE.view='select'; render(); };
+  document.getElementById('extraSegBtn').onclick = async ()=>{
+    const id = document.getElementById('extraSegId').value.trim();
+    const msg = document.getElementById('extraSegMsg');
+    if(!STATE.segments.some(x => x.segmentId === id)){ msg.style.color = 'var(--flag)'; msg.textContent = 'No segment with that ID.'; return; }
+    const rec = STATE.responses[id];
+    if(rec && rec.complete){ await reviewCompletedSegment(id); return; }
+    STATE.reviewMode = false;
+    await beginSegment(id);
+  };
   document.querySelectorAll('[data-jump]').forEach(el=>{
     el.onclick = async ()=>{
       const id = el.getAttribute('data-jump');
@@ -671,7 +688,7 @@ function draftKey(){ return 'osha:draft:'+STATE.coder; }
 async function saveDraft(){
   // While reviewing an already-completed segment, never touch the shared draft slot —
   // it may belong to a different, still-in-progress segment and must not be clobbered.
-  if(STATE.reviewMode) return true;
+  if(STATE.reviewMode || isOutsideAssignment()) return true;   // never overwrite the draft of an assigned segment
   const draft = { segmentId: STATE.currentSegmentId, sectionIndex: STATE.sectionIndex, sectionState: STATE.sectionState };
   return await safeSet(draftKey(), JSON.stringify(draft));
 }
@@ -764,6 +781,14 @@ async function reviewCompletedSegment(segmentId){
   STATE.justResumed = false;
   STATE.view = 'code';
   render();
+}
+
+function gateOf(answers, secId){ return answers ? answers[secId] : undefined; }
+
+// A segment the coder opened that is NOT on their assigned list (e.g. a second-coder pass).
+// It saves under their own name, never under someone else's.
+function isOutsideAssignment(){
+  return !!STATE.currentSegmentId && assignedList().indexOf(STATE.currentSegmentId) === -1;
 }
 
 function currentSegmentObj(){
@@ -862,9 +887,11 @@ function renderCode(){
     ${sectionTextHtml}
     <div class="btnrow"><button class="primary" id="continueBtn" ${sectionComplete()?'':'disabled'}>Continue</button></div>
     ${sectionComplete() ? '' : '<p class="small chrome">Answer every item above to continue.</p>'}
+    ${(!sectionComplete() && (section.single || section.singleWithinGroup)) ? '<div class="btnrow"><button type="button" id="noneFitBtn">None of these fit — change my gate answer to No</button></div><p class="small chrome">Use this if nothing above applies. It clears this section and records the gate as No, so you are never forced to pick a wrong option.</p>' : ''}
     <div id="warnBox"></div>`;
   }
 
+  const outsideBanner = (!STATE.reviewMode && isOutsideAssignment()) ? `<div class="flagbar chrome" style="color:#8a6d00;background:#FFF6DD;border-color:#e0c060;">Second-coder pass: this segment is not on your assigned list. It saves under <strong>${escapeHtml(STATE.coder)}</strong>. Progress is not auto-saved here, so finish the segment and click Save in one sitting.</div>` : '';
   const resumeBanner = STATE.justResumed ? `<div class="flagbar chrome" style="color:var(--good);background:#E5F0E9;border-color:var(--good);">Resumed where you left off on this segment.</div>` : '';
   STATE.justResumed = false;
   const reviewBanner = STATE.reviewMode ? `<div class="flagbar chrome" style="color:#8a6d00;background:#FFF6DD;border-color:#e0c060;">Reviewing a segment you already finished. Step through to "Save" at the end to update the saved answer — nothing changes until then.</div>` : '';
@@ -873,6 +900,7 @@ function renderCode(){
     ${topbar(`${STATE.coder} · segment ${doneCount+1} of ${list.length}`)}
     ${resumeBanner}
     ${reviewBanner}
+    ${outsideBanner}
     <div class="progress chrome">${progressHtml}</div>
     <div class="card">
       <div class="segment-label chrome">Segment text (comment identity hidden)</div>
@@ -902,6 +930,7 @@ function renderCode(){
       saveDraft();
     };
     document.getElementById('gateNo').onclick = ()=>{
+      section.items.forEach(it=>{ STATE.sectionState.answers[it.code] = undefined; STATE.sectionState.texts[it.code] = undefined; });
       STATE.sectionState.answers[section.id] = false;
       STATE.sectionState.sectionsDone[section.id] = 'no';
       STATE.sectionIndex++;
@@ -909,7 +938,7 @@ function renderCode(){
       saveDraft();
     };
   } else {
-    document.getElementById('revertGate').onclick = ()=>{
+    const revertGateToNo = ()=>{
       if(!confirm('This clears any answers already given in this section. Continue?')) return;
       section.items.forEach(it=>{ STATE.sectionState.answers[it.code] = undefined; STATE.sectionState.texts[it.code] = undefined; });
       if(section.sectionText) STATE.sectionState.texts[section.sectionText.code] = undefined;
@@ -919,6 +948,8 @@ function renderCode(){
       render();
       saveDraft();
     };
+    document.getElementById('revertGate').onclick = revertGateToNo;
+    if(document.getElementById('noneFitBtn')) document.getElementById('noneFitBtn').onclick = revertGateToNo;
     document.querySelectorAll('button[data-code]').forEach(el=>{
       el.onclick = ()=>{
         const code = el.getAttribute('data-code');
@@ -1118,6 +1149,11 @@ function renderSummary(){
         render();
         return;
       }
+      if(isOutsideAssignment()){
+        STATE.view = 'mylist';
+        render();
+        return;
+      }
       await clearDraft();
       const list = assignedList();
       const next = list.find(id => !(STATE.responses[id] && STATE.responses[id].complete));
@@ -1140,6 +1176,7 @@ async function saveCurrentSegment(){
     rationale: STATE.sectionState.rationale || '',
     confidence: STATE.sectionState.confidence || null,
     confidenceExplain: STATE.sectionState.confidenceExplain || '',
+    outsideAssignment: isOutsideAssignment(),
     codedAt: new Date().toISOString()
   };
   STATE.responses[seg.segmentId] = record;
@@ -1295,8 +1332,9 @@ async function buildExportRows(){
   // gate_X = 1 (Yes), 0 (No), blank (never answered). With these, an item column of 0
   // is a real "no" only when its section's gate_X is 1; if gate_X is 0 the item was
   // never asked (structural zero, treat as NA).
-  const gateCols = CODEBOOK.map(s => 'gate_' + s.id);
-  const header = ['coder','commentId','segmentId','flagged','group_resolution','non_substantive','memo','rationale','confidence','confidenceExplain','codedAt'].concat(allCols).concat(textCols).concat(gateCols);
+  const gateIds = ['A','B','C','D','E','F','G','H','I','J','K'];
+  const gateCols = gateIds.map(id => 'gate_' + id);
+  const header = ['coder','commentId','segmentId','flagged','group_resolution','non_substantive','memo','rationale','confidence','confidenceExplain','codedAt'].concat(allCols).concat(textCols).concat(gateCols).concat(['outside_assignment']);
   const rows = [header];
   for(const coder of CODERS){
     const responses = await loadCoderResponses(coder);
@@ -1307,10 +1345,11 @@ async function buildExportRows(){
       const row = [coder, r.commentId, segmentId, r.flagged?1:0, resolution, r.nonSubstantive||'', r.memo||'', r.rationale||'', r.confidence||'', r.confidenceExplain||'', r.codedAt||''];
       allCols.forEach(c => row.push(r.answers && r.answers[c] ? 1 : 0));
       textCols.forEach(c => { const code = c.replace('_specify',''); row.push((r.texts && r.texts[code]) || ''); });
-      CODEBOOK.forEach(s => {
-        const g = r.answers ? r.answers[s.id] : undefined;
+      gateIds.forEach(id => {
+        const g = r.answers ? r.answers[id] : undefined;
         row.push(g === true ? 1 : (g === false ? 0 : ''));
       });
+      row.push(r.outsideAssignment ? 1 : 0);
       rows.push(row);
     });
   }
@@ -1373,11 +1412,11 @@ async function buildConsensusRows(){
 
     let total = 0;
     const sections = CODEBOOK.map(sec=>{
-      const gateVals = entries.map(e => e.r.answers ? e.r.answers[sec.id] : undefined);
+      const gateVals = entries.map(e => gateOf(e.r.answers, sec.id));
       const gateStatus = fieldStatus(gateVals.map(v => v === true));
       const items = sec.items.map(it=>{
         const cells = entries.map(e=>{
-          const gateYes = !!(e.r.answers && e.r.answers[sec.id] === true);
+          const gateYes = gateOf(e.r.answers, sec.id) === true;
           const yes = !!(e.r.answers && e.r.answers[it.code] === true);
           return { coder:e.coder, val: yes ? 'yes' : (gateYes ? 'no' : 'na'),
                    text: (it.hasText && e.r.texts && e.r.texts[it.code]) ? e.r.texts[it.code] : '' };
@@ -1433,21 +1472,50 @@ function consSectionHtml(row, S, rec){
   const gateRow = `<tr class="gate-row c-${S.gateStatus}">
       <th>Gate: ${escapeHtml(sec.gate)}</th>
       ${S.gateVals.map(v => `<td>${v===true?'Yes':v===false?'No':'—'}</td>`).join('')}
-      <td class="final">${S.gateStatus==='disagree' ? consFinalSelect(row.segmentId, 'gate:'+sec.id, rec) : ''}</td>
+      <td class="final">${consFinalSelect(row.segmentId, 'gate:'+sec.id, rec)}</td>
     </tr>`;
   // Nobody said Yes to the gate and nobody disagrees: one compact line instead of a wall of gray.
-  if(!S.anyYes && S.dis === 0){
-    return `<table class="cons-table"><thead>${head}</thead><tbody>${gateRow}</tbody></table>`;
-  }
   const itemRows = S.items.map(i => `<tr class="c-${i.status}">
       <th>${escapeHtml(i.item.label)}</th>
       ${i.cells.map(c => `<td>${valLabel(c.val)}${c.text ? ': “'+escapeHtml(c.text)+'”' : ''}</td>`).join('')}
-      <td class="final">${i.status==='disagree' ? consFinalSelect(row.segmentId, i.item.code, rec) : ''}</td>
+      <td class="final">${consFinalSelect(row.segmentId, i.item.code, rec)}</td>
     </tr>`).join('');
   const textRows = (S.sectionText.length && sec.sectionText)
     ? `<tr><th>${escapeHtml(sec.sectionText.label)}</th><td colspan="${row.entries.length+1}">${S.sectionText.map(x=>`<strong>${escapeHtml(firstName(x.coder))}:</strong> ${escapeHtml(x.text)}`).join(' &nbsp;·&nbsp; ')}</td></tr>`
     : '';
+  if(!S.anyYes && S.dis === 0){
+    // Nobody said Yes and nobody disagrees: one compact line, but the items stay one click away
+    // so the team can still set a code nobody picked (set the gate to Yes first).
+    return `<table class="cons-table"><thead>${head}</thead><tbody>${gateRow}</tbody></table>
+      <details class="chrome small" style="margin:2px 0 10px;"><summary>Show items for this section, to set a team decision</summary>
+      <table class="cons-table"><tbody>${itemRows}</tbody></table></details>`;
+  }
   return `<table class="cons-table"><thead>${head}</thead><tbody>${gateRow}${itemRows}${textRows}</tbody></table>`;
+}
+
+// ---- Override history -------------------------------------------------------------------------
+// Every consensus save keeps the record it replaces in rec.history (oldest first). Nothing in a
+// snapshot is ever edited or dropped, so earlier decisions and notes survive any override.
+function consFinalText(f){
+  const k = Object.keys(f || {});
+  return k.length ? k.map(x => x + '=' + (f[x] ? 'Yes' : 'No')).join(', ') : '(no team decisions set)';
+}
+function consHistoryHtml(rec){
+  const h = (rec && rec.history) || [];
+  if(!h.length) return '';
+  return `<details class="chrome small" style="margin:6px 0;" data-cons-history><summary>Earlier versions (${h.length}) — kept when the team overrides a decision</summary>` +
+    h.slice().reverse().map(e => `<div class="cons-hist">
+      <strong>${e.legacy ? 'Earlier saved decision (old format)' : 'Saved ' + escapeHtml(e.savedAt ? new Date(e.savedAt).toLocaleString() : 'unknown time')}</strong>
+      ${e.recordedBy ? ' by ' + escapeHtml(e.recordedBy) : ''} · status ${escapeHtml(e.status || 'open')}<br>
+      <em>Team decisions then:</em> ${escapeHtml(consFinalText(e.final))}<br>
+      ${e.decision ? '<em>Decision:</em> ' + escapeHtml(e.decision) + '<br>' : ''}
+      ${e.discussion ? '<em>Discussion:</em> ' + escapeHtml(e.discussion) + '<br>' : ''}
+      ${e.supersededAt ? '<span class="h-reason">Replaced ' + escapeHtml(new Date(e.supersededAt).toLocaleString()) + (e.supersededBy ? ' by ' + escapeHtml(e.supersededBy) : '') + (e.overrideReason ? ' — reason: ' + escapeHtml(e.overrideReason) : '') + '</span>' : ''}
+    </div>`).join('') + '</details>';
+}
+function consFinalChanged(prevFinal, final){
+  const a = prevFinal || {}, b = final || {};
+  return Object.keys(a).concat(Object.keys(b)).filter((k,i,arr) => arr.indexOf(k) === i && a[k] !== b[k]);
 }
 
 function consCardHtml(row){
@@ -1493,6 +1561,9 @@ function consCardHtml(row){
         ${legacyNote ? '<div class="small">Pre-filled from an earlier saved decision — saving here moves it to the new record.</div>' : ''}</div>
       <div class="field"><label>Discussion notes</label>
         <textarea data-f="discussion">${escapeHtml((rec && rec.discussion) || '')}</textarea></div>
+      <div class="field"><label>Reason for override <span class="small">(required if you change an earlier team decision, or set a value the coders had agreed on)</span></label>
+        <input type="text" data-f="reason" placeholder="e.g. Codebook v3.1 refined the definition of this code" style="width:100%;"></div>
+      ${consHistoryHtml(rec)}
       <div class="btnrow">
         <label class="small">Status
           <select data-f="status"><option value="open"${status==='open'?' selected':''}>Open</option><option value="resolved"${status==='resolved'?' selected':''}>Resolved</option></select></label>
@@ -1527,9 +1598,12 @@ function consApplyFilter(f){
 
 function consensusCsv(){
   const codes = [];
-  CODEBOOK.forEach(s => { codes.push('gate:'+s.id); s.items.forEach(it => codes.push(it.code)); });
+  CODEBOOK.forEach(s => {
+    codes.push('gate:'+s.id); s.items.forEach(it => codes.push(it.code));
+  });
   const header = ['segmentId','commentId','why_included','fields_in_disagreement','status','final_decision','discussion_notes','recorded_by','saved_at']
-    .concat(codes.map(c => 'final_'+c.replace(':','_')));
+    .concat(codes.map(c => 'final_'+c.replace(':','_')))
+    .concat(['team_override_fields', 'override_history']);   // appended last so existing column positions don't move
   const out = [header];
   CONS.rows.forEach(r=>{
     const rec = CONS.records[r.segmentId] || {};
@@ -1543,7 +1617,13 @@ function consensusCsv(){
     });
     out.push([r.segmentId, r.commentId, why.join('; '), disCodes.join(' '), rec.status || 'open',
               rec.decision||'', rec.discussion||'', rec.recordedBy||'', rec.savedAt||'']
-      .concat(codes.map(c => rec.final && c in rec.final ? (rec.final[c] ? 1 : 0) : '')));
+      .concat(codes.map(c => rec.final && c in rec.final ? (rec.final[c] ? 1 : 0) : ''))
+      // fields where the team set a value although the coders did not disagree (an override)
+      .concat([Object.keys(rec.final || {}).filter(k => disCodes.indexOf(k) === -1).join(' ')])
+      // every earlier version, oldest first, so the CSV keeps what the team decided and wrote before an override
+      .concat([(rec.history || []).map((e,n) => 'v' + (n+1) + ' [' + (e.savedAt || (e.legacy ? 'old format' : '')) + (e.recordedBy ? ' by ' + e.recordedBy : '') + '] status=' + (e.status || 'open') +
+        ' | team: ' + consFinalText(e.final) + ' | decision: ' + (e.decision || '') + ' | discussion: ' + (e.discussion || '') +
+        (e.overrideReason ? ' | replaced because: ' + e.overrideReason : '')).join(' || ')]));
   });
   return rowsToCsv(out);
 }
@@ -1605,15 +1685,58 @@ async function renderConsensus(){
         if(sel.value === 'yes') final[sel.dataset.final] = true;
         else if(sel.value === 'no') final[sel.dataset.final] = false;
       });
-      const undecided = card.querySelectorAll('select[data-final]').length - Object.keys(final).length;
-      const rec = {
+      const undecided = Array.from(card.querySelectorAll('tr.c-disagree select[data-final]')).filter(sel => !sel.value).length;
+      btn.disabled = true; msg.style.color = ''; msg.textContent = 'Saving…';
+      // Re-read the latest saved record first, so a save by someone else since this screen loaded
+      // is kept in the history instead of being overwritten.
+      let prev = CONS.records[segId] || null;
+      const fresh = await safeGet(CONSENSUS_PREFIX + segId);
+      if(fresh){ try{ prev = JSON.parse(fresh); }catch(e){ /* keep the on-screen copy */ } }
+      const legacy = (!prev && CONS.legacy[segId]) ? CONS.legacy[segId] : null;
+      const reason = card.querySelector('[data-f="reason"]').value.trim();
+      const redKeys = Array.from(card.querySelectorAll('tr.c-disagree select[data-final]')).map(x => x.dataset.final);
+      const changed = prev ? consFinalChanged(prev.final, final) : [];
+      // an override = changing/removing an earlier team decision, or a first decision on a field the coders agreed on
+      const overrides = changed.filter(k => (prev && k in (prev.final || {})) || redKeys.indexOf(k) === -1);
+      if(overrides.length && !reason){
+        btn.disabled = false; msg.style.color = 'var(--flag)';
+        msg.textContent = 'Not saved. Add a short reason for the override (' + overrides.join(', ') + '). Nothing has been lost.';
+        card.querySelector('[data-f="reason"]').focus();
+        return;
+      }
+      if(!prev && !overrides.length){
+        // first save on this segment: overrides of coder agreement still need a reason
+        const firstOver = Object.keys(final).filter(k => redKeys.indexOf(k) === -1);
+        if(firstOver.length && !reason){
+          btn.disabled = false; msg.style.color = 'var(--flag)';
+          msg.textContent = 'Not saved. Add a short reason for the override (' + firstOver.join(', ') + ').';
+          card.querySelector('[data-f="reason"]').focus();
+          return;
+        }
+      }
+      const now = new Date().toISOString();
+      const by = card.querySelector('[data-f="by"]').value;
+      const history = ((prev && prev.history) || []).slice();
+      const next = {
         status: card.querySelector('[data-f="status"]').value,
         decision: card.querySelector('[data-f="decision"]').value,
         discussion: card.querySelector('[data-f="discussion"]').value,
-        recordedBy: card.querySelector('[data-f="by"]').value,
-        final, savedAt: new Date().toISOString()
+        recordedBy: by,
+        final, savedAt: now
       };
-      btn.disabled = true; msg.style.color = ''; msg.textContent = 'Saving…';
+      const same = prev && prev.status === next.status && prev.decision === next.decision &&
+        prev.discussion === next.discussion && prev.recordedBy === next.recordedBy && !consFinalChanged(prev.final, final).length;
+      if(same){
+        btn.disabled = false; msg.textContent = 'No changes to save.'; return;
+      }
+      if(prev){
+        history.push({ status: prev.status, decision: prev.decision, discussion: prev.discussion, recordedBy: prev.recordedBy,
+          final: prev.final || {}, savedAt: prev.savedAt, supersededAt: now, supersededBy: by, overrideReason: reason });
+      } else if(legacy && (legacy.note || '')){
+        history.push({ legacy: true, status: 'resolved', decision: legacy.note, discussion: '', recordedBy: '', final: {},
+          supersededAt: now, supersededBy: by, overrideReason: reason });
+      }
+      const rec = history.length ? Object.assign({}, next, { history }) : next;
       const ok = await safeSet(CONSENSUS_PREFIX + segId, JSON.stringify(rec));
       btn.disabled = false;
       if(!ok){
@@ -1628,6 +1751,9 @@ async function renderConsensus(){
       tag.classList.toggle('ok', rec.status === 'resolved');
       msg.textContent = 'Saved ' + new Date(rec.savedAt).toLocaleTimeString() +
         (rec.status === 'resolved' && undecided ? ` — note: ${undecided} red field(s) still have no team decision.` : '');
+      card.querySelector('[data-f="reason"]').value = '';
+      const hOld = card.querySelector('[data-cons-history]'); if(hOld) hOld.remove();
+      card.querySelector('[data-f="reason"]').closest('.field').insertAdjacentHTML('afterend', consHistoryHtml(rec));
       consUpdateSummary();
     };
   });
